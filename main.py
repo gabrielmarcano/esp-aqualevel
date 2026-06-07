@@ -4,33 +4,83 @@ import struct
 import machine
 import time
 import sys
+from machine import Pin, WDT
 
-# Two-point calibration (measure with a tape measure and adjust):
-#   FULL_DISTANCE_MM  = sensor->water distance when the tank is FULL  (100%, the air-gap "offset")
-#   EMPTY_DISTANCE_MM = sensor->bottom distance when the tank is EMPTY (0%)
-FULL_DISTANCE_MM = 300
-EMPTY_DISTANCE_MM = 2000
+# ======================================================================
+# CONFIG  ([VERIFY] = depends on opening the Press Control on the bench)
+# ======================================================================
 
-# Sensor reading
-SAMPLES = 5  # Number of reads per measurement (the median is used)
-READ_TIMEOUT_MS = 1000  # Max time to wait for a valid packet
+# --- Tank level calibration (two-point, measure on site) ---
+FULL_DISTANCE_MM = 300      # sensor->water when FULL (air-gap offset) -> 100%
+EMPTY_DISTANCE_MM = 2000    # sensor->bottom when EMPTY -> 0%
 
-CHANNEL = 3  # Receiver's channel
-MAC_STRING = "C8:F0:9E:A7:B5:9D"  # Receiver's MAC
+# --- Control setpoints / timing ---
+START_FILL_PCT = 40         # start filling at/below this level
+STOP_FILL_PCT = 95          # stop filling at/above this level
+MIN_OFF_S = 120             # forced rest after the pump stops (anti short-cycle)
+LOOP_S = 1                  # control loop period
+MAX_FILL_S = 30 * 60        # safety: max continuous fill before backoff
+DRY_BACKOFF_S = (600, 1200, 2400, 3600)  # 10/20/40/60 min; last value repeats
 
-# Platform detection for ESP8266 vs ESP32 differences
+# --- Sensor reading ---
+SAMPLES = 5
+READ_TIMEOUT_MS = 1000
+SENSOR_FAULTS_TO_TRIP = 3   # consecutive failed measurements -> FAULT
+
+# --- Pump control interface [VERIFY] ---
+PUMP_PIN = 25               # GPIO -> relay-coil driver/veto (via transistor)
+PUMP_ACTIVE_HIGH = True     # True: GPIO high = pump allowed/on
+
+# --- Press Control "Failure" LED sense (optional; None to disable) [VERIFY] ---
+FAILURE_PIN = 26            # GPIO <- Failure LED (opto/divider); set None to skip
+FAILURE_ACTIVE_HIGH = True  # True: GPIO high = Failure asserted (dry run)
+
+# --- Telemetry (ESP-NOW broadcast to the indoor gateway) ---
+CHANNEL = 3
+MAC_STRING = "C8:F0:9E:A7:B5:9D"
+TELEMETRY_S = 5             # send state at least this often
+
+# --- Watchdog ---
+WDT_TIMEOUT_MS = 8000
+
+# --- Platform / UART (A02YYUW) ---
 IS_ESP8266 = sys.platform == "esp8266"
-
-# UART pins for the ESP32 (the ESP8266 uses UART0 with its default pins)
 ESP32_UART_ID = 2
 ESP32_UART_TX = 17
 ESP32_UART_RX = 16
 
-# peer in byte format = b"\xaa\xbb\xcc\xdd\xee\xff"
-peer = bytes([int(p, 16) for p in MAC_STRING.split(":")])
+# State codes (kept stable for the gateway/telemetry decoder)
+ST_BOOT, ST_LOCKOUT, ST_IDLE, ST_FILLING, ST_FAULT, ST_DRY_BACKOFF = range(6)
+_STATE_NAME = {
+    ST_BOOT: "BOOT", ST_LOCKOUT: "LOCKOUT", ST_IDLE: "IDLE",
+    ST_FILLING: "FILLING", ST_FAULT: "FAULT", ST_DRY_BACKOFF: "DRY_BACKOFF",
+}
 
 
-def wifi_reset():  # Reset wifi to AP_IF off, STA_IF on and disconnected
+# ======================================================================
+# Hardware setup
+# ======================================================================
+
+# Pump output, forced to the safe (off) level at construction
+pump_pin = Pin(PUMP_PIN, Pin.OUT, value=(0 if PUMP_ACTIVE_HIGH else 1))
+
+# Failure-LED input (optional)
+fail_in = None if FAILURE_PIN is None else Pin(FAILURE_PIN, Pin.IN)
+
+
+def set_pump(on):
+    """Allow/veto the pump. Fail-safe level is applied as the 'off' state."""
+    pump_pin.value(1 if (bool(on) == PUMP_ACTIVE_HIGH) else 0)
+
+
+def read_failure():
+    """True if the Press Control flags Failure (dry run), or None if not wired."""
+    if fail_in is None:
+        return None
+    return (fail_in.value() == 1) == FAILURE_ACTIVE_HIGH
+
+
+def wifi_reset():  # AP off, STA on and disconnected
     sta = network.WLAN(network.WLAN.IF_STA)
     sta.active(False)
     ap = network.WLAN(network.WLAN.IF_AP)
@@ -44,6 +94,7 @@ def wifi_reset():  # Reset wifi to AP_IF off, STA_IF on and disconnected
     return sta, ap
 
 
+peer = bytes([int(p, 16) for p in MAC_STRING.split(":")])
 sta, ap = wifi_reset()
 sta.config(channel=CHANNEL)
 
@@ -53,24 +104,20 @@ e.add_peer(peer)
 
 # UART at 9600 baud (A02YYUW)
 if IS_ESP8266:
-    # ESP8266: UART0 on TX=GPIO1 and RX=GPIO3 (shared with the USB REPL)
     uart = machine.UART(0, baudrate=9600)
     uart.init(9600, bits=8, parity=None, stop=1)
 else:
-    # ESP32: dedicated UART so it doesn't interfere with the REPL on UART0
     uart = machine.UART(
-        ESP32_UART_ID,
-        baudrate=9600,
-        bits=8,
-        parity=None,
-        stop=1,
-        tx=ESP32_UART_TX,
-        rx=ESP32_UART_RX,
+        ESP32_UART_ID, baudrate=9600, bits=8, parity=None, stop=1,
+        tx=ESP32_UART_TX, rx=ESP32_UART_RX,
     )
 
 
+# ======================================================================
+# Sensor
+# ======================================================================
+
 def median(values):
-    """Return the median of a list of numbers."""
     s = sorted(values)
     n = len(s)
     mid = n // 2
@@ -80,127 +127,133 @@ def median(values):
 
 
 def read_distance_mm(timeout_ms=READ_TIMEOUT_MS):
-    """
-    Read the UART bus until a valid A02YYUW data packet is found and return
-    the distance in millimeters, or None if no valid packet arrives within
-    timeout_ms (prevents the read from blocking forever).
-    """
-    # The sensor sends data continuously.
-    # Read byte by byte until we find the header (0xFF).
+    """One framed A02YYUW read in mm, or None if no valid packet in timeout_ms."""
     deadline = time.ticks_add(time.ticks_ms(), timeout_ms)
     while time.ticks_diff(deadline, time.ticks_ms()) > 0:
         if uart.any():
-            # 1. Look for the header byte
-            header = uart.read(1)
-            if header == b"\xff":
-
-                # 2. Read the next 3 bytes (High data, Low data, Checksum)
+            if uart.read(1) == b"\xff":
                 data = uart.read(3)
-
                 if data and len(data) == 3:
-                    h_data, l_data, checksum = data[0], data[1], data[2]
-
-                    # 3. Validate the checksum
-                    # The checksum is (0xFF + H_DATA + L_DATA) truncated to 8 bits
-                    if ((0xFF + h_data + l_data) & 0xFF) == checksum:
-
-                        # 4. Assemble the distance
-                        return (h_data << 8) | l_data
-                    # Checksum failed: corrupt packet, keep searching
+                    h, l, chk = data[0], data[1], data[2]
+                    if ((0xFF + h + l) & 0xFF) == chk:
+                        return (h << 8) | l
         else:
-            # Small pause to avoid hogging the CPU when there's no data
             time.sleep_ms(10)
-
     return None
 
 
-def get_distance_mm(samples=SAMPLES, timeout_ms=READ_TIMEOUT_MS):
-    """
-    Take several reads and return the median in mm to filter out outliers
-    (foam, ripples, echoes). Returns None if no valid reading is obtained.
-    """
+def get_level_pct():
+    """Median of SAMPLES reads -> fill percentage (0-100), or None on failure."""
     readings = []
-    for _ in range(samples):
-        d = read_distance_mm(timeout_ms)
+    for _ in range(SAMPLES):
+        d = read_distance_mm()
         if d is not None:
             readings.append(d)
-
     if not readings:
         return None
-
-    return median(readings)
-
-
-def calculate_percentage(distance_to_water_mm):
-    """
-    Compute the tank fill percentage from the measured distance, using the
-    two-point calibration (FULL/EMPTY).
-
-      100%  when distance == FULL_DISTANCE_MM  (water at the top, air-gap offset)
-        0%  when distance == EMPTY_DISTANCE_MM (water at the bottom)
-    """
-    # Usable measuring range = real height of the water column
-    span_mm = EMPTY_DISTANCE_MM - FULL_DISTANCE_MM
-
-    # The closer the water is to the sensor, the fuller the tank
-    percentage = (EMPTY_DISTANCE_MM - distance_to_water_mm) / span_mm * 100
-
-    # Clamp between 0 and 100 (guards against readings outside the calibrated range)
-    percentage = max(0, min(100, percentage))
-
-    return percentage
+    distance = median(readings)
+    span = EMPTY_DISTANCE_MM - FULL_DISTANCE_MM
+    pct = (EMPTY_DISTANCE_MM - distance) / span * 100
+    return max(0, min(100, pct))
 
 
-print("Starting tank level meter...")
+# ======================================================================
+# Telemetry
+# ======================================================================
 
-# while True:
-#     try:
-#         # 1. Get the distance (empty space)
-#         distance_to_water_mm = get_distance_mm()
-#
-#         if distance_to_water_mm is not None:
-#             # 2. Compute the percentage (filled space)
-#             percent_full = calculate_percentage(distance_to_water_mm)
-#
-#             print(f"Distance to water: {distance_to_water_mm:.0f} mm")
-#             print(f"Tank level: {percent_full:.1f} %")
-#             print("-----------------------------")
-#
-#         else:
-#             print("Could not read the sensor (checksum failed or no data).")
-#
-#     except KeyboardInterrupt:
-#         print("Stopped.")
-#         break
-#     except Exception as e:
-#         print(f"Error: {e}")
-#
-#     # Wait 5 seconds before the next measurement
-#     time.sleep(5)
+def send_state(level, pump_on, state, flags):
+    """Fire-and-forget ESP-NOW broadcast. Never blocks/raises into control."""
+    try:
+        pkt = struct.pack(
+            "<BfBBB", 0xA1,
+            -1.0 if level is None else float(level),
+            1 if pump_on else 0, state, flags,
+        )
+        e.send(peer, pkt)
+    except Exception:
+        pass
 
 
-try:
-    distance_to_water_mm = get_distance_mm()
+# ======================================================================
+# Control loop
+# ======================================================================
 
-    if distance_to_water_mm is not None:
+wdt = WDT(timeout=WDT_TIMEOUT_MS)
 
-        percentage = calculate_percentage(distance_to_water_mm)
+set_pump(False)
+state = ST_LOCKOUT          # start locked out so we never slam the pump on at boot
+last_stop_ms = time.ticks_ms()
+fill_start_ms = 0
+backoff_until_ms = 0
+backoff_idx = 0
+fault_count = 0
+last_tx_ms = -10 ** 9
 
-        print(f"Distance to water: {distance_to_water_mm:.0f} mm")
-        print(f"Tank level: {percentage:.1f} %")
+print("AquaLevel controller starting...")
 
-        # 'f' means we pack the number as a "float" (4 bytes)
-        data_packet = struct.pack("f", percentage)
+while True:
+    wdt.feed()
+    now = time.ticks_ms()
 
-        e.send(peer, data_packet)
-        print("Data sent over ESP-NOW.")
+    level = get_level_pct()
+    fault_count = 0 if level is not None else (fault_count + 1)
+    sensor_fault = fault_count >= SENSOR_FAULTS_TO_TRIP
+    failure = read_failure()
 
-    else:
-        print("Could not read the sensor (checksum failed or no data).")
+    # --- Global fail-safe: lost sensor -> pump off, FAULT ---
+    if sensor_fault and state != ST_FAULT:
+        set_pump(False)
+        last_stop_ms = now
+        state = ST_FAULT
 
-except Exception as e:
-    print(f"Error: {e}")
+    # --- State machine ---
+    if state == ST_FAULT:
+        if not sensor_fault:
+            state = ST_LOCKOUT          # recovered; rest before refilling
+            last_stop_ms = now
 
-print("Sleeping for 15 minutes...")
-# machine.deepsleep uses milliseconds and works on ESP8266 and ESP32
-machine.deepsleep(900000)  # 900,000 ms = 15 min
+    elif state == ST_LOCKOUT:
+        if time.ticks_diff(now, last_stop_ms) >= MIN_OFF_S * 1000:
+            state = ST_IDLE
+
+    elif state == ST_DRY_BACKOFF:
+        if time.ticks_diff(now, backoff_until_ms) >= 0:
+            state = ST_IDLE
+
+    elif state == ST_IDLE:
+        if level is not None and level <= START_FILL_PCT:
+            set_pump(True)
+            fill_start_ms = now
+            state = ST_FILLING
+
+    elif state == ST_FILLING:
+        reason = None
+        if level is not None and level >= STOP_FILL_PCT:
+            reason = "full"
+        elif failure is True:
+            reason = "dry"
+        elif time.ticks_diff(now, fill_start_ms) >= MAX_FILL_S * 1000:
+            reason = "timeout"
+
+        if reason is not None:
+            set_pump(False)
+            last_stop_ms = now
+            if reason == "full":
+                backoff_idx = 0
+                state = ST_LOCKOUT
+            else:                       # dry / timeout -> escalating backoff
+                d = DRY_BACKOFF_S[min(backoff_idx, len(DRY_BACKOFF_S) - 1)]
+                backoff_until_ms = time.ticks_add(now, d * 1000)
+                backoff_idx += 1
+                state = ST_DRY_BACKOFF
+
+    # --- Telemetry ---
+    pump_on = state == ST_FILLING
+    flags = ((1 if failure else 0)
+             | (2 if sensor_fault else 0)
+             | (4 if state == ST_DRY_BACKOFF else 0))
+    if time.ticks_diff(now, last_tx_ms) >= TELEMETRY_S * 1000:
+        send_state(level, pump_on, state, flags)
+        last_tx_ms = now
+
+    time.sleep(LOOP_S)
